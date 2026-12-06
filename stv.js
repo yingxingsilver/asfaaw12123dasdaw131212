@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         STV Auto-Chinese (Pro)
 // @namespace    stv-auto-zh-pro
-// @version      8.0
-// @description  Automatic restoration of sangtacviet chapters & directory to original Chinese text. Performance edition: single-pass mark detection, guarded noise/watermark cleanup, early-exit CJK cleaning, reusable template fragment parser, adaptive lazy rendering. Catalog restored from oridata with random-space repair.
+// @version      8.3
+// @description  Restore sangtacviet chapters & directory to original Chinese. Drops translation units with no Chinese original (empty t), catalog cache rewrites chaptername, escaped-slash tolerance, adaptive lazy rendering.
 // @match        *://sangtacviet.com/*
 // @match        *://sangtacviet.vip/*
 // @match        *://sangtacviet.app/*
@@ -16,7 +16,7 @@
 'use strict';
 
 // -----------------------------
-// 设备自适应（低端机降载）
+// 设备自适应
 // -----------------------------
 const LOW_END =
 (navigator.deviceMemory && navigator.deviceMemory <= 2) ||
@@ -25,9 +25,9 @@ const FIRST_SCREEN = LOW_END ? 3 : 6;
 const IO_MARGIN = LOW_END ? '400px 0px' : '800px 0px';
 const BATCH_FALLBACK = LOW_END ? 8 : 15;
 const PARSE_TIMEOUT = 3000;
+const MAX_RESP = 4000000;
 
 const CONTENT_ID_RE = /^(maincontent|cld-)/;
-// 合并标记检测：一条正则一次扫描（t 属性非空 / id 以 ran 开头）
 const MARK_RE = /<i\s[^>]*(?:\bt\s*=\s*['"][^'"]|id\s*=\s*['"]ran)/i;
 const WATERMARK_RE = /Bạn đang đọc|Người mua|bản lưu trong hệ thống|Vì\s+vấn\s+đề\s+nội\s+dung|nguồn\s+này\s+không\s+hỗ\s+trợ\s+xem\s+văn\s+bản\s+gốc|không\s+hỗ\s+trợ\s+xem\s+văn\s+bản\s+gốc|Đọc trên web/i;
 const BLOCK_TAGS = new Set([
@@ -37,6 +37,9 @@ const BLOCK_TAGS = new Set([
 ]);
 const JOIN_TAGS = new Set(['I', 'SPAN', 'B', 'EM', 'STRONG', 'A', 'FONT', 'U', 'S']);
 const MO_SKIP_TAGS = new Set(['SCRIPT', 'STYLE', 'LINK', 'META', 'IMG', 'BR', 'HR', 'INPUT', 'IFRAME']);
+// 翻译单元选择器：有 t 或 v 的 <i> 都算（v 存在但无 t 的也丢弃）
+const UNIT_SEL = 'i[t],i[v]';
+const UNIT_SEL_ALL = 'i[t], i[v], i[id^="ran"]';
 
 let suppressSet = false;
 let styleInjected = false;
@@ -46,14 +49,13 @@ const ric = window.requestIdleCallback
 : fn => setTimeout(fn, 1);
 const isIOSSafari = /iPad|iPhone|iPod/.test(navigator.userAgent) && !window.MSStream;
 
-// 在 hook 之前捕获原生 innerHTML setter，供 template 解析复用
 const NATIVE_INNERHTML_SET =
 Object.getOwnPropertyDescriptor(Element.prototype, 'innerHTML').set;
 const tpl = document.createElement('template');
-const parser = new DOMParser(); // 仅异常回退使用
+const parser = new DOMParser();
 
 // -----------------------------
-// 文本清理（合并空白趟 + 无 CJK 早退）
+// 文本清理
 // -----------------------------
 const RE_WS = /[\u00a0\r\n\t]+| {2,}/g;
 const RE_ANY_CJK = /[\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF\u3000-\u303F\uFF00-\uFFEF]/;
@@ -67,7 +69,6 @@ function cleanText(s) {
 if (!s) return '';
 if (typeof s !== 'string') s = String(s);
 s = s.replace(RE_WS, ' ');
-// 纯越南语 / 标点文本直接跳过 5 趟中文正则
 if (RE_ANY_CJK.test(s)) {
 s = s
 .replace(RE_HAN_HAN, '$1')
@@ -78,14 +79,9 @@ s = s
 }
 return s.trim();
 }
-
-// 廉价预筛 + 单正则
 function hasMark(html) {
-return typeof html === 'string' &&
-html.indexOf('<i') !== -1 &&
-MARK_RE.test(html);
+return typeof html === 'string' && html.indexOf('<i') !== -1 && MARK_RE.test(html);
 }
-
 function injectStyles() {
 if (styleInjected) return;
 styleInjected = true;
@@ -97,7 +93,6 @@ el.textContent =
 '.stv-b img{max-width:100%;height:auto;display:block;margin:.5em auto}';
 (document.head || document.documentElement).appendChild(el);
 }
-
 function stripTags(html, open, close) {
 let s = html, idx;
 const oLen = open.length, cLen = close.length;
@@ -108,8 +103,6 @@ s = s.slice(0, idx) + s.slice(end + cLen);
 }
 return s;
 }
-
-// 命中关键词才执行对应清理，避免无谓正则扫描
 function stripNoise(html) {
 let s = html;
 if (s.indexOf('<script') !== -1) s = stripTags(s, '<script', '</script>');
@@ -122,14 +115,12 @@ s = s.replace(/nguồn\s+này\s+không\s+hỗ\s+trợ\s+xem\s+văn\s+bản\s+g�
 }
 return s;
 }
-
 function hasWatermarkHint(html) {
 return html.indexOf('Bạn') !== -1 ||
 html.indexOf('Người mua') !== -1 ||
 html.indexOf('Đọc trên web') !== -1 ||
 html.indexOf('bản lưu') !== -1;
 }
-
 function removeWatermarkElements(root) {
 if (!root || !root.querySelectorAll) return;
 const els = root.querySelectorAll('p,div,span,center,section,font,h1,h2,h3,h4');
@@ -152,14 +143,14 @@ parent.remove();
 }
 }
 }
-
 function translateTEl(el) {
 if (!el || el.nodeType !== 1 || el.tagName !== 'I') return;
 const cls = el.getAttribute('class') || '';
 if (/^fa[rsbl]?\b/i.test(cls)) return;
-const zh = el.getAttribute('t') || '';
-if (!zh) return;
-el.textContent = cleanText(zh);
+const zh = cleanText(el.getAttribute('t') || '');
+// 没有中文原文（t 为空 / 只有 v）→ 直接丢弃该字段
+if (!zh) { el.remove(); return; }
+el.textContent = zh;
 el.removeAttribute('t');
 el.removeAttribute('h');
 el.removeAttribute('v');
@@ -174,7 +165,7 @@ el.removeAttribute('id');
 }
 function translateOne(el) {
 if (!el || el.nodeType !== 1 || el.tagName !== 'I') return;
-if (el.hasAttribute('t')) translateTEl(el);
+if (el.hasAttribute('t') || el.hasAttribute('v')) translateTEl(el);
 else if (/^ran/i.test(el.getAttribute('id') || '')) translateRanEl(el);
 }
 function isJoinable(el) {
@@ -190,8 +181,11 @@ const old = node.nodeValue;
 const val = cleanText(old);
 if (val !== old) node.nodeValue = val;
 if (!val) {
-const prev = node.previousSibling;
-const next = node.nextSibling;
+// 跳过相邻的空白文本节点（丢弃元素后会留下连续空隙）
+let prev = node.previousSibling;
+while (prev && prev.nodeType === 3 && !prev.nodeValue.trim()) prev = prev.previousSibling;
+let next = node.nextSibling;
+while (next && next.nodeType === 3 && !next.nodeValue.trim()) next = next.nextSibling;
 if (isJoinable(prev) && isJoinable(next)) drop.push(node);
 }
 }
@@ -200,47 +194,32 @@ const n = drop[i];
 if (n.parentNode) n.remove();
 }
 }
-
-// -----------------------------
-// 复用 template 的惰性 fragment 解析（替代每次新建 Document）
-// -----------------------------
 function parseRoot(html) {
 NATIVE_INNERHTML_SET.call(tpl, html);
 const root = tpl.content;
 if (root.childNodes.length || !html.length) return root;
-// 极少数完整文档结构回退
-try {
-return parser.parseFromString(html, 'text/html').body;
-} catch (_) {
-return root;
+try { return parser.parseFromString(html, 'text/html').body; } catch (_) { return root; }
 }
-}
-
 function simpleTransform(html) {
 try {
 const cleaned = stripNoise(html);
 const root = parseRoot(cleaned);
 root.querySelectorAll('script,style').forEach(n => n.remove());
 if (hasWatermarkHint(cleaned)) removeWatermarkElements(root);
-root.querySelectorAll('i[t]').forEach(translateTEl);
+root.querySelectorAll(UNIT_SEL).forEach(translateTEl);
 root.querySelectorAll('i[id^="ran"]').forEach(translateRanEl);
 normalizeInline(root);
 return tpl.innerHTML;
-} catch (_) {
-return html;
+} catch (_) { return html; }
 }
-}
-
 function transform(rawHtml) {
 const cleaned = stripNoise(rawHtml);
 const root = parseRoot(cleaned);
 root.querySelectorAll('script,style').forEach(n => n.remove());
-const wm = hasWatermarkHint(cleaned);
-if (wm) removeWatermarkElements(root);
-root.querySelectorAll('i[t]').forEach(translateTEl);
+if (hasWatermarkHint(cleaned)) removeWatermarkElements(root);
+root.querySelectorAll(UNIT_SEL).forEach(translateTEl);
 root.querySelectorAll('i[id^="ran"]').forEach(translateRanEl);
 normalizeInline(root);
-
 const blocks = [];
 const buf = [];
 function flush() {
@@ -254,7 +233,6 @@ buf.length = 0;
 html = cleanText(html);
 if (html) blocks.push(html);
 }
-// 直接遍历 live childNodes，避免 Array.from 分配
 const children = root.childNodes;
 for (let i = 0; i < children.length; i++) {
 const child = children[i];
@@ -275,11 +253,8 @@ buf.push(child);
 flush();
 return blocks;
 }
-
 let pxPerChar = 27 / 55;
-function estimatePx(html) {
-return Math.max(27, Math.ceil(html.length * pxPerChar));
-}
+function estimatePx(html) { return Math.max(27, Math.ceil(html.length * pxPerChar)); }
 function calibrate(node) {
 if (!('ResizeObserver' in window)) return;
 const ro = new ResizeObserver(entries => {
@@ -302,7 +277,6 @@ if (el.id && CONTENT_ID_RE.test(el.id)) return true;
 if (el.closest && el.closest('#inner') && el.classList && el.classList.contains('contentbox')) return true;
 return false;
 }
-
 function lazyRender(container, rawHtml) {
 injectStyles();
 const old = states.get(container);
@@ -398,10 +372,6 @@ setTimeout(step, 50);
 }
 });
 }
-
-// -----------------------------
-// DOM setter hook（廉价预筛优先）
-// -----------------------------
 function hookProperty(proto, prop, handler) {
 const desc = Object.getOwnPropertyDescriptor(proto, prop);
 if (!desc || !desc.set) return false;
@@ -461,14 +431,16 @@ return origInsert.call(this, pos, val);
 })();
 
 // -----------------------------
-// 目录响应处理（oridata 原文还原 + 随机空格修复）
+// 目录响应处理
 // -----------------------------
 const CAT_URL_RE = /sajax=(?:getchapterlist|chapterlist|getchap|listchapter|listchap|catalog)|\/(?:chapterlist|catalog)|ngmar=(?:chapterlist|getchapterlist)|danh[-_]sach/i;
 const HAN_RE = /[\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF]/;
 const SEP_ENTRY_RE = /-\s*\/\s*\/\s*-/;
 const SEP_FIELD_RE = /-\s*\/\s*-/;
-const ORI_KEYS = ['oridata', 'orichapterlist', 'orilist', 'origindata', 'rawdata'];
-const DATA_KEYS = ['data', 'chapterlist', 'chaplist'];
+const SLASH_ESC_RE = /\\+\//g;
+const CN_NUM_RE = /^(?:第)?[0-9〇零一二三四五六七八九十百千两]+[章节卷回]/;
+const ORI_KEYS = ['oridata', 'orichapterlist', 'orilist', 'origindata', 'rawdata', 'oridata1', 'original'];
+const DATA_KEYS = ['data', 'chapterlist', 'chaplist', 'list', 'chapters'];
 const CAT_RULES = [
 [/^Chương\s+mở\s+đầu\b/gi, '序章'],
 [/^Chương\s+đẩy\b/gi, '推书'],
@@ -496,10 +468,18 @@ const CAT_RULES = [
 [/Nhà\s+ăn/gi, '食堂'],
 [/Đêm\s+khuya/gi, '深夜']
 ];
+function hasEscapedSlash(s) { return typeof s === 'string' && s.indexOf('\\/') !== -1; }
+function unescapeSlash(s) {
+if (typeof s !== 'string' || s.indexOf('\\') === -1) return s;
+return s.replace(SLASH_ESC_RE, '/');
+}
+function reslash(s) { return s.replace(/\//g, '\\/'); }
 function hasHan(s) { return HAN_RE.test(s); }
 function looksLikeCatalog(s) {
-return typeof s === 'string' && s.length > 20 &&
-/-\s*\/\s*-/.test(s) && /\d{5,12}/.test(s);
+if (typeof s !== 'string' || s.length < 20) return false;
+if (s.indexOf('-/-') === -1 && s.indexOf('\\/') === -1) return false;
+const u = unescapeSlash(s);
+return /-\s*\/\s*-/.test(u) && /\d{4,12}/.test(u);
 }
 function findKey(obj, names) {
 const keys = Object.keys(obj);
@@ -508,19 +488,23 @@ if (names.indexOf(keys[i].trim().toLowerCase()) !== -1) return keys[i];
 }
 return null;
 }
+function normalizeIndexSpace(t) {
+if (CN_NUM_RE.test(t)) return t;
+return t.replace(/^(\d{1,5}[.、．]?)\s*(?=\S)/, '$1 ');
+}
 function cleanCatalogTitle(t) {
 t = cleanText(t);
 t = t.replace(/(\d)\s+(?=\d)/g, '$1');
 t = t.replace(/^((?:第)?[0-9〇零一二三四五六七八九十百千两]+[章节卷回])(?=[\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF])/, '$1 ');
 t = t.replace(/^(番外[0-9]*)(?=[\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF])/, '$1 ');
-return t;
+return normalizeIndexSpace(t);
 }
 function translateCatalogTitle(t) {
 t = cleanText(t);
 for (let i = 0; i < CAT_RULES.length; i++) t = t.replace(CAT_RULES[i][0], CAT_RULES[i][1]);
-return cleanText(t);
+return normalizeIndexSpace(cleanText(t));
 }
-function rebuildCatalog(s, titleFn) {
+function rebuildCatalog(s, titleFn, col) {
 const trailing = /-\s*\/\s*\/\s*-\s*$/.test(s);
 const entries = s.split(SEP_ENTRY_RE);
 const out = [];
@@ -532,7 +516,10 @@ if (f.length === 2) {
 const id2 = f[0].replace(/\s+/g, '');
 if (/^\d{4,12}$/.test(id2)) {
 const t2 = titleFn(f[1]);
-if (t2) out.push(id2 + '-/-' + t2);
+if (t2) {
+out.push(id2 + '-/-' + t2);
+if (col) { col.m[id2] = t2; if (!col.n) col.f = id2; col.l = id2; col.n++; }
+}
 continue;
 }
 out.push(ent); continue;
@@ -551,22 +538,23 @@ else title = f.slice(2).join('-/-');
 title = titleFn(title);
 if (!title) continue;
 out.push(head + '-/-' + id + '-/-' + title + (flag ? '-/-' + flag : ''));
+if (col) { col.m[id] = title; if (!col.n) col.f = id; col.l = id; col.n++; }
 }
 return out.join('-//-') + (trailing ? '-//-' : '');
+}
+function fixCatalogValue(v, col) {
+const esc = hasEscapedSlash(v);
+const u = unescapeSlash(v);
+const out = hasHan(u)
+? rebuildCatalog(u, cleanCatalogTitle, col)
+: rebuildCatalog(u, translateCatalogTitle);
+return esc ? reslash(out) : out;
 }
 function processCatalogString(text) {
 if (!text) return text;
 let s = stripNoise(text);
-if (hasMark(s)) {
-try { return simpleTransform(s); } catch (_) {}
-}
-if (looksLikeCatalog(s)) {
-try {
-return hasHan(s)
-? rebuildCatalog(s, cleanCatalogTitle)
-: rebuildCatalog(s, translateCatalogTitle);
-} catch (_) {}
-}
+if (hasMark(s)) { try { return simpleTransform(s); } catch (_) {} }
+if (looksLikeCatalog(s)) { try { return fixCatalogValue(s); } catch (_) {} }
 return s;
 }
 function processCatalogObject(obj) {
@@ -574,15 +562,17 @@ let changed = false;
 const walk = o => {
 if (!o || typeof o !== 'object') return;
 const oriKey = findKey(o, ORI_KEYS);
-if (oriKey && typeof o[oriKey] === 'string' && looksLikeCatalog(o[oriKey]) && hasHan(o[oriKey])) {
+if (oriKey && typeof o[oriKey] === 'string' && looksLikeCatalog(o[oriKey]) && hasHan(unescapeSlash(o[oriKey]))) {
 let fx = null;
-try { fx = rebuildCatalog(o[oriKey], cleanCatalogTitle); } catch (_) {}
+const col = { m: {}, n: 0, f: '', l: '' };
+try { fx = fixCatalogValue(o[oriKey], col); } catch (_) {}
 if (fx) {
 if (fx !== o[oriKey]) { o[oriKey] = fx; changed = true; }
 const dataKey = findKey(o, DATA_KEYS);
 if (dataKey) {
 if (typeof o[dataKey] === 'string' && o[dataKey] !== fx) { o[dataKey] = fx; changed = true; }
 } else { o['data'] = fx; changed = true; }
+if (col.n) storeCatalog(col);
 }
 }
 const keys = Object.keys(o);
@@ -591,15 +581,8 @@ const k = keys[i];
 const v = o[k];
 if (typeof v === 'string') {
 let nv = v;
-if (looksLikeCatalog(v)) {
-try {
-nv = hasHan(v)
-? rebuildCatalog(v, cleanCatalogTitle)
-: rebuildCatalog(v, translateCatalogTitle);
-} catch (_) {}
-} else {
-nv = processCatalogString(v);
-}
+if (looksLikeCatalog(v)) { try { nv = fixCatalogValue(v); } catch (_) {} }
+else nv = processCatalogString(v);
 if (nv !== v) { o[k] = nv; changed = true; }
 } else if (v && typeof v === 'object') {
 walk(v);
@@ -609,21 +592,293 @@ walk(v);
 walk(obj);
 return changed;
 }
+function parseJsonLoose(text) {
+let s = text;
+if (s.charCodeAt(0) === 0xFEFF) s = s.slice(1);
+s = s.trim();
+let obj = null;
+try { obj = JSON.parse(s); } catch (_) {}
+if (typeof obj === 'string') {
+try { const o2 = JSON.parse(obj); if (o2 && typeof o2 === 'object') obj = o2; } catch (_) {}
+}
+if (obj && typeof obj === 'object') return obj;
+const a = s.indexOf('{'), b = s.lastIndexOf('}');
+if (a !== -1 && b > a) {
+try { const o3 = JSON.parse(s.slice(a, b + 1)); if (o3 && typeof o3 === 'object') return o3; } catch (_) {}
+}
+return null;
+}
 function processCatalogResponse(text) {
 if (!text) return text;
-if (text.length > 2000000) return stripNoise(text);
-let obj = null;
-try { obj = JSON.parse(text); } catch (_) {}
-if (obj && typeof obj === 'object') {
-return processCatalogObject(obj) ? JSON.stringify(obj) : text;
+if (text.length > MAX_RESP) return stripNoise(text);
+const escaped = hasEscapedSlash(text);
+const obj = parseJsonLoose(text);
+if (obj) {
+if (!processCatalogObject(obj)) return text;
+let out = JSON.stringify(obj);
+if (escaped) out = reslash(out);
+return out;
+}
+const u = unescapeSlash(text);
+if (looksLikeCatalog(u) && hasHan(u)) {
+try {
+const col = { m: {}, n: 0, f: '', l: '' };
+let out = rebuildCatalog(u, cleanCatalogTitle, col);
+if (col.n) storeCatalog(col);
+if (escaped) out = reslash(out);
+return out;
+} catch (_) {}
 }
 return processCatalogString(text);
 }
 function maybeCatalogText(t) {
-return typeof t === 'string' && t.length > 40 && t.length <= 2000000 &&
-(t.indexOf('oridata') !== -1 || t.indexOf('-/-') !== -1);
+if (typeof t !== 'string' || t.length <= 40 || t.length > MAX_RESP) return false;
+return t.indexOf('oridata') !== -1 || t.indexOf('-/-') !== -1 || t.indexOf('-\\/-') !== -1;
 }
-function hookXhrCatalog(xhr) {
+
+// -----------------------------
+// 中文目录缓存
+// -----------------------------
+const CAT_CACHE_KEY = 'stv_zh_cat_v1';
+const CAT_CACHE_MAX_BOOKS = 10;
+const CAT_CACHE_MAX_CHAPS = 30000;
+let catCache = null;
+let catCachePending = false;
+let numIdx = null;
+
+function loadCatCache() {
+if (catCache) return catCache;
+catCache = { v: 1, books: {} };
+try {
+const raw = localStorage.getItem(CAT_CACHE_KEY);
+if (raw) {
+const o = JSON.parse(raw);
+if (o && o.v === 1 && o.books) catCache = o;
+}
+} catch (_) {}
+return catCache;
+}
+function bookIdFromPath(p) {
+const m = /\/truyen\/[^/]+\/\d+\/(\d{3,10})/i.exec(p || '');
+return m ? m[1] : '';
+}
+function currentBookKey() {
+try { return bookIdFromPath(location.pathname) || 'misc'; } catch (_) { return 'misc'; }
+}
+function storeCatalog(col) {
+try {
+const c = loadCatCache();
+const key = currentBookKey();
+const sig = col.n + '|' + col.f + '|' + col.l;
+const old = c.books[key];
+if (old && old.s === sig) { old.t = Date.now(); retryLastChapter(); return; }
+c.books[key] = { t: Date.now(), s: sig, c: col.m };
+numIdx = null;
+scheduleCatCacheWrite();
+retryLastChapter();
+} catch (_) {}
+}
+function scheduleCatCacheWrite() {
+if (catCachePending) return;
+catCachePending = true;
+setTimeout(() => { ric(() => { catCachePending = false; writeCatCache(); }); }, 800);
+}
+function writeCatCache() {
+const c = catCache;
+if (!c) return;
+try {
+let keys = Object.keys(c.books);
+if (keys.length > CAT_CACHE_MAX_BOOKS) {
+keys.sort((a, b) => (c.books[a].t || 0) - (c.books[b].t || 0));
+const drop = keys.length - CAT_CACHE_MAX_BOOKS;
+for (let i = 0; i < drop; i++) delete c.books[keys[i]];
+}
+keys = Object.keys(c.books);
+let total = 0;
+for (let i = 0; i < keys.length; i++) total += Object.keys(c.books[keys[i]].c || {}).length;
+if (total > CAT_CACHE_MAX_CHAPS) {
+keys.sort((a, b) => (c.books[a].t || 0) - (c.books[b].t || 0));
+for (let i = 0; i < keys.length && total > CAT_CACHE_MAX_CHAPS; i++) {
+total -= Object.keys(c.books[keys[i]].c || {}).length;
+delete c.books[keys[i]];
+}
+}
+localStorage.setItem(CAT_CACHE_KEY, JSON.stringify(c));
+} catch (_) {
+try {
+const ks = Object.keys(c.books).sort((a, b) => (c.books[a].t || 0) - (c.books[b].t || 0));
+const half = Math.ceil(ks.length / 2);
+for (let i = 0; i < half; i++) delete c.books[ks[i]];
+localStorage.setItem(CAT_CACHE_KEY, JSON.stringify(c));
+} catch (_2) {}
+}
+}
+function lookupZhById(id) {
+const c = loadCatCache();
+const k = currentBookKey();
+const b = c.books[k];
+if (b && b.c && b.c[id]) return b.c[id];
+for (const kk in c.books) {
+if (kk === k) continue;
+const bb = c.books[kk];
+if (bb && bb.c && bb.c[id]) return bb.c[id];
+}
+return '';
+}
+function lookupZhByNumber(n) {
+const key = currentBookKey();
+if (key === 'misc') return '';
+const c = loadCatCache();
+const b = c.books[key];
+if (!b || !b.c) return '';
+if (!numIdx) numIdx = {};
+let idx = numIdx[key];
+if (!idx) {
+idx = numIdx[key] = { ok: {}, dup: {} };
+for (const id in b.c) {
+const m = /^(\d{1,5})[.、．\s]/.exec(b.c[id]);
+if (!m) continue;
+const num = String(+m[1]);
+if (idx.dup[num]) continue;
+if (idx.ok[num]) { delete idx.ok[num]; idx.dup[num] = 1; }
+else idx.ok[num] = b.c[id];
+}
+}
+return idx.ok[String(n)] || '';
+}
+
+// -----------------------------
+// 章节响应：定点替换 chaptername
+// -----------------------------
+const CHAPTER_MARK_RE = /"chaptername\s*"\s*:\s*"/i;
+const VN_ORD_RE = /(?:T\s*h\s*ứ\s*(\d+)\s*c\s*h\s*ư\s*ơ\s*n\s*g|C\s*h\s*ư\s*ơ\s*n\s*g\s*(\d+))/i;
+const ID_PARAM_RE = /(?:chapterid|chapter_id|chapid|chapter|chap|cid)\s*[=:;]\s*(\d{4,12})/gi;
+const LOOSE_ID_RE = /\d{5,12}/g;
+let lastChapter = null;
+let titleDomTimer = 0;
+
+function maybeChapterText(t) {
+return typeof t === 'string' && t.length > 20 && t.length <= MAX_RESP && t.indexOf('chaptername') !== -1;
+}
+function jsonStringSpan(text, re) {
+const m = re.exec(text);
+if (!m) return null;
+const s = m.index + m[0].length;
+let i = s;
+while (i < text.length) {
+const ch = text.charCodeAt(i);
+if (ch === 92) { i += 2; continue; }
+if (ch === 34) break;
+i++;
+}
+if (i >= text.length) return null;
+return { s: s, e: i };
+}
+function spliceJsonString(text, span, val) {
+const oldInner = text.slice(span.s, span.e);
+let inner = JSON.stringify(val).slice(1, -1);
+if (/\\n$/.test(oldInner)) inner += '\\n';
+if (text.indexOf('\\/') !== -1) inner = inner.replace(/\//g, '\\/');
+if (inner === oldInner) return text;
+return text.slice(0, span.s) + inner + text.slice(span.e);
+}
+function pushId(v, out, seen, skip) {
+if (!v || v === skip || seen[v]) return;
+seen[v] = 1;
+out.push(v);
+}
+function resolveChapter(reqStr, head, vn) {
+const ids = [], seen = Object.create(null);
+let skip = '';
+try { skip = bookIdFromPath(location.pathname); } catch (_) {}
+let m;
+if (reqStr) {
+ID_PARAM_RE.lastIndex = 0;
+while ((m = ID_PARAM_RE.exec(reqStr))) pushId(m[1], ids, seen, skip);
+}
+if (head) {
+ID_PARAM_RE.lastIndex = 0;
+while ((m = ID_PARAM_RE.exec(head))) pushId(m[1], ids, seen, skip);
+}
+if (reqStr) {
+LOOSE_ID_RE.lastIndex = 0;
+while ((m = LOOSE_ID_RE.exec(reqStr))) pushId(m[0], ids, seen, skip);
+}
+try {
+LOOSE_ID_RE.lastIndex = 0;
+const p = location.pathname;
+while ((m = LOOSE_ID_RE.exec(p))) pushId(m[0], ids, seen, skip);
+} catch (_) {}
+for (let i = 0; i < ids.length; i++) {
+const t = lookupZhById(ids[i]);
+if (t) return { id: ids[i], zh: t };
+}
+if (vn) {
+const mm = VN_ORD_RE.exec(vn);
+if (mm) {
+const n = +(mm[1] || mm[2]);
+if (n > 0) {
+const t = lookupZhByNumber(n);
+if (t) return { id: '', zh: t };
+}
+}
+}
+return null;
+}
+function processChapterResponse(text, reqStr) {
+if (!maybeChapterText(text)) return text;
+const span = jsonStringSpan(text, CHAPTER_MARK_RE);
+if (!span) return text;
+const inner = text.slice(span.s, span.e);
+let vn = inner;
+try { vn = JSON.parse('"' + inner + '"'); } catch (_) {}
+vn = String(vn).trim();
+const head = text.slice(0, 800);
+const hit = resolveChapter(reqStr, head, vn);
+lastChapter = { vn: vn, zh: hit ? hit.zh : '', req: reqStr || '', head: head, applied: false };
+if (!hit) return text;
+const out = spliceJsonString(text, span, hit.zh);
+if (out !== text) scheduleTitleDom();
+return out;
+}
+function retryLastChapter() {
+if (!lastChapter || lastChapter.zh) return;
+const hit = resolveChapter(lastChapter.req, lastChapter.head, lastChapter.vn);
+if (hit) { lastChapter.zh = hit.zh; lastChapter.applied = false; scheduleTitleDom(); }
+}
+function scheduleTitleDom() {
+if (titleDomTimer) return;
+titleDomTimer = setTimeout(() => { titleDomTimer = 0; applyTitleDom(); }, 120);
+}
+function applyTitleDom() {
+if (!lastChapter || !lastChapter.zh) return;
+const vn = lastChapter.vn, zh = lastChapter.zh;
+if (!vn || vn === zh) return;
+try {
+if (document.title && document.title.indexOf(vn) !== -1) {
+document.title = document.title.split(vn).join(zh);
+}
+} catch (_) {}
+const els = document.querySelectorAll(
+'h1,h2,h3,[id*="chaptername"],[class*="chaptername"],[id*="chapname"],[class*="chap-name"],[class*="chapter-name"]'
+);
+for (let i = 0; i < els.length && i < 40; i++) {
+const el = els[i];
+if (el.children.length) continue;
+const txt = (el.textContent || '').trim();
+if (!txt || txt.length > 200 || txt === zh) continue;
+if (txt === vn) { el.textContent = zh; lastChapter.applied = true; continue; }
+if (txt.indexOf(vn) !== -1 && txt.length <= vn.length + 40) {
+el.textContent = txt.split(vn).join(zh);
+lastChapter.applied = true;
+}
+}
+}
+
+// -----------------------------
+// 网络钩子
+// -----------------------------
+function hookXhrStv(xhr) {
 if (xhr._stvHooked) return;
 xhr._stvHooked = true;
 try {
@@ -635,8 +890,10 @@ const compute = (self, raw) => {
 if (done) return fixed === null ? raw : fixed;
 done = true;
 try {
-if (self.status >= 200 && self.status < 300 && maybeCatalogText(raw)) {
-const f = processCatalogResponse(raw);
+if (self.status >= 200 && self.status < 300 && typeof raw === 'string') {
+let f = raw;
+if (maybeChapterText(raw)) f = processChapterResponse(raw, self._stvReq || '');
+else if (maybeCatalogText(raw)) f = processCatalogResponse(raw);
 if (f !== raw) fixed = f;
 }
 } catch (_) {}
@@ -662,7 +919,16 @@ if (typeof raw === 'string') return compute(this, raw);
 if (raw && typeof raw === 'object' && !objDone) {
 objDone = true;
 try {
-if (this.status >= 200 && this.status < 300) processCatalogObject(raw);
+if (this.status >= 200 && this.status < 300) {
+if (raw.chaptername != null) {
+const vn = String(raw.chaptername).trim();
+const hit = resolveChapter(this._stvReq || '', '', vn);
+lastChapter = { vn: vn, zh: hit ? hit.zh : '', req: this._stvReq || '', head: '', applied: false };
+if (hit) { raw.chaptername = hit.zh; scheduleTitleDom(); }
+} else {
+processCatalogObject(raw);
+}
+}
 } catch (_) {}
 }
 return raw;
@@ -680,11 +946,11 @@ return _open.apply(this, arguments);
 XMLHttpRequest.prototype.send = function (body) {
 try {
 const u = this._stvUrl || '';
-// 仅短字符串 body 参与匹配，避免大 POST / FormData 无谓分配
 const b = (typeof body === 'string' && body.length < 4096) ? body : '';
 const s = u + '&' + b;
 if (/sajax=readchapter/.test(s) && /prefetch=true/.test(s)) return;
-hookXhrCatalog(this);
+this._stvReq = s;
+hookXhrStv(this);
 } catch (_) {}
 return _send.apply(this, arguments);
 };
@@ -698,10 +964,14 @@ try {
 const bd = init && init.body;
 bodyStr = (typeof bd === 'string' && bd.length < 4096) ? bd : '';
 } catch (_) {}
+const s = url + '&' + bodyStr;
 let maybe = false;
 try {
-const s = url + '&' + bodyStr;
 maybe = CAT_URL_RE.test(s) || /sajax=|ngmar=|index\.php/i.test(s);
+if (!maybe) {
+const m = (init && init.method) || (input && input.method) || '';
+if (/post/i.test(String(m))) maybe = true;
+}
 } catch (_) {}
 const p = _fetch.apply(this, arguments);
 if (!maybe) return p;
@@ -711,8 +981,9 @@ const ct = (response.headers.get('content-type') || '').toLowerCase();
 if (ct && !/json|text|html/.test(ct)) return response;
 const clone = response.clone();
 return clone.text().then(text => {
-if (!maybeCatalogText(text)) return response;
-const fixed = processCatalogResponse(text);
+let fixed = text;
+if (maybeChapterText(text)) fixed = processChapterResponse(text, s);
+else if (maybeCatalogText(text)) fixed = processCatalogResponse(text);
 if (fixed !== text) {
 return new Response(fixed, {
 status: response.status,
@@ -728,7 +999,7 @@ return response;
 }
 
 // -----------------------------
-// DOM 监听与兜底扫描（过滤 + 防抖）
+// DOM 监听与兜底扫描
 // -----------------------------
 const moNodes = new Set();
 let moQueued = false;
@@ -737,16 +1008,10 @@ if (!node || node.nodeType !== 1) return;
 if (!node.isConnected) return;
 if (node.closest && node.closest('#maincontent, [id^="cld-"]')) return;
 let found = false;
-if (node.matches && node.matches('i[t], i[id^="ran"]')) {
-translateOne(node);
-found = true;
-}
+if (node.matches && node.matches(UNIT_SEL_ALL)) { translateOne(node); found = true; }
 if (node.querySelectorAll) {
-const els = node.querySelectorAll('i[t], i[id^="ran"]');
-if (els.length) {
-found = true;
-els.forEach(translateOne);
-}
+const els = node.querySelectorAll(UNIT_SEL_ALL);
+if (els.length) { found = true; els.forEach(translateOne); }
 }
 if (found) normalizeInline(node);
 }
@@ -761,16 +1026,12 @@ const added = m.addedNodes;
 for (let i = 0; i < added.length; i++) {
 const node = added[i];
 if (node.nodeType !== 1) continue;
-// 跳过自身渲染产物与不可能含标记的节点
 if (node.classList && node.classList.contains('stv-b')) continue;
 if (MO_SKIP_TAGS.has(node.tagName)) continue;
 moNodes.add(node);
 }
 }
-if (!moQueued && moNodes.size) {
-moQueued = true;
-requestAnimationFrame(flushMoQueue);
-}
+if (!moQueued && moNodes.size) { moQueued = true; requestAnimationFrame(flushMoQueue); }
 });
 function fallbackSweep() {
 document.querySelectorAll('#maincontent, [id^="cld-"]').forEach(root => {
@@ -778,15 +1039,18 @@ if (states.has(root)) return;
 const html = root.innerHTML;
 if (html && html.length > 200 && hasMark(html)) lazyRender(root, html);
 });
-const els = document.querySelectorAll('i[t], i[id^="ran"]');
-if (!els.length) return;
+const els = document.querySelectorAll(UNIT_SEL_ALL);
+if (els.length) {
 const parents = new Set();
 els.forEach(el => {
 if (el.closest && el.closest('#maincontent, [id^="cld-"]')) return;
+const p = el.parentElement;
 translateOne(el);
-if (el.parentElement) parents.add(el.parentElement);
+if (p) parents.add(p);
 });
 parents.forEach(p => normalizeInline(p));
+}
+applyTitleDom();
 }
 function boot() {
 fallbackSweep();
@@ -797,12 +1061,13 @@ function scheduleSweep() {
 if (sweepTimer) return;
 sweepTimer = setTimeout(() => { sweepTimer = 0; fallbackSweep(); }, 60);
 }
-if (document.readyState === 'loading') {
-document.addEventListener('DOMContentLoaded', boot);
-} else {
-setTimeout(boot, 0);
-}
+if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot);
+else setTimeout(boot, 0);
 window.addEventListener('load', () => { setTimeout(fallbackSweep, 120); });
+window.addEventListener('pagehide', () => { try { writeCatCache(); } catch (_) {} });
+document.addEventListener('visibilitychange', () => {
+if (document.visibilityState === 'hidden') { try { writeCatCache(); } catch (_) {} }
+});
 try {
 ['pushState', 'replaceState'].forEach(method => {
 const original = history[method];
@@ -815,5 +1080,12 @@ return ret;
 }
 });
 window.addEventListener('popstate', scheduleSweep);
+} catch (_) {}
+
+try {
+window.__stvFixCatalog = processCatalogResponse;
+window.__stvFixChapter = processChapterResponse;
+window.__stvFixHtml = simpleTransform;
+window.__stvCatCache = loadCatCache;
 } catch (_) {}
 })();
