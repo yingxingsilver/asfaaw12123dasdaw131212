@@ -1,7 +1,7 @@
 // ==UserScript==
-// @name         STV Auto-Chinese (Pro)
+// @name         STV Auto-Chinese STV自动中文
 // @namespace    stv-auto-zh-pro
-// @version      8.3
+// @version      8.2
 // @description  Restore sangtacviet chapters & directory to original Chinese. Drops translation units with no Chinese original (empty t), catalog cache rewrites chaptername, escaped-slash tolerance, adaptive lazy rendering.
 // @match        *://sangtacviet.com/*
 // @match        *://sangtacviet.vip/*
